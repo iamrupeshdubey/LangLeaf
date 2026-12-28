@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>LangLeaf</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8faf9;
+      --surface: #ffffff;
+      --surface-hover: #f1f5f3;
+      --border: rgba(15, 23, 22, 0.09);
+      --border-strong: rgba(15, 23, 22, 0.14);
+      --text: #111b19;
+      --text-muted: #5d706b;
+      --text-subtle: #839590;
+      --accent: #10b981;
+      --accent-hover: #059669;
+      --accent-soft: rgba(16, 185, 129, 0.12);
+      --accent-text: #047857;
+      --danger: #dc2626;
+      --shadow: 0 1px 2px rgba(15, 23, 22, 0.05);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1615;
+        --surface: #17211f;
+        --surface-hover: #1e2b28;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.13);
+        --text: #eef4f2;
+        --text-muted: #93a7a2;
+        --text-subtle: #647873;
+        --accent: #10b981;
+        --accent-hover: #059669;
+        --accent-soft: rgba(16, 185, 129, 0.16);
+        --accent-text: #34d399;
+        --danger: #f87171;
+        --shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      width: 320px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .brand-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: linear-gradient(145deg, #10b981, #059669);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 2px 6px rgba(16, 185, 129, 0.28);
+      flex-shrink: 0;
+    }
+
+    .brand-icon svg {
+      width: 15px;
+      height: 15px;
+      fill: #fff;
+    }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--text-subtle);
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .dot.active {
+      background: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .lang-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      box-shadow: var(--shadow);
+      margin-bottom: 12px;
+    }
+
+    .select-wrap {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+    }
+
+    select {
+      width: 100%;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      padding: 5px 22px 5px 6px;
+      border-radius: 7px;
+      cursor: pointer;
+      outline: none;
+      text-overflow: ellipsis;
+    }
+
+    select:hover {
+      background: var(--surface-hover);
+    }
+
+    .select-wrap::after {
+      content: "";
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      width: 5px;
+      height: 5px;
+      border-right: 1.5px solid var(--text-muted);
+      border-bottom: 1.5px solid var(--text-muted);
+      transform: translateY(-65%) rotate(45deg);
+      pointer-events: none;
+    }
+
+    .arrow {
+      color: var(--text-subtle);
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+
+    .target-pill {
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      font: inherit;
+      border: none;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.08s ease, opacity 0.15s ease;
+    }
+
+    button:active {
+      transform: scale(0.985);
+    }
+
+    .btn-primary {
+      flex: 1.4;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(16, 185, 129, 0.25);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      flex: 1;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 550;
+      box-shadow: var(--shadow);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      cursor: pointer;
+    }
+
+    .setting-row + .setting-row {
+      border-top: 1px solid var(--border);
+    }
+
+    .setting-text {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .setting-text.disabled {
+      color: var(--text-subtle);
+    }
+
+    .switch {
+      position: relative;
+      width: 34px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--border-strong);
+      transition: background 0.18s ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+      transition: transform 0.18s ease;
+    }
+
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+
+    .switch input:checked + .slider::before {
+      transform: translateX(14px);
+    }
+
+    .switch input:disabled + .slider {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .status {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      min-height: 16px;
+      margin: 2px 2px 10px;
+      line-height: 1.35;
+    }
+
+    .status.error {
+      color: var(--danger);
+    }
+
+    .saved-section {
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .saved-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+      font-size: 11px;
+      font-weight: 550;
+      color: var(--text-muted);
+      letter-spacing: 0.01em;
+    }
+
+    .clear-btn {
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 550;
+    }
+
+    .clear-btn:hover {
+      color: var(--danger);
+      background: var(--surface-hover);
+    }
+
+    .clear-btn[hidden] {
+      display: none;
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 5px 4px 9px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--text);
+    }
+
+    .chip-size {
+      color: var(--text-subtle);
+      font-size: 10.5px;
+    }
+
+    .chip-remove {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--text-subtle);
+      font-size: 13px;
+      line-height: 1;
+    }
+
+    .chip-remove:hover {
+      background: var(--surface-hover);
+      color: var(--danger);
+    }
+
+    .empty {
+      font-size: 11.5px;
+      color: var(--text-subtle);
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24">
+          <path d="M19.5 4.5C12.8 4.2 7.2 6.8 5.4 11.9c-.6 1.8-.6 3.7-.1 5.3l4.1-4.1a1 1 0 1 1 1.4 1.4l-4.2 4.2c1.6.5 3.6.5 5.4-.1 5.2-1.8 7.8-7.4 7.5-14.1Z" />
+        </svg>
+      </div>
+      <span class="brand-name">LangLeaf</span>
+    </div>
+    <span class="dot active" id="statusDot" title="Auto-translate status"></span>
+  </div>
+
+  <div class="lang-bar">
+    <div class="select-wrap">
+      <select id="langSelect" aria-label="Source language">
+        <option value="">Auto-detect</option>
+      </select>
+    </div>
+    <span class="arrow" aria-hidden="true">→</span>
+    <span class="target-pill">English</span>
+  </div>
+
+  <div class="actions">
+    <button class="btn-primary" id="translateBtn">Translate page</button>
+    <button class="btn-secondary" id="restoreBtn">Original</button>
+  </div>
+
+  <div class="card">
+    <label class="setting-row">
+      <span class="setting-text">Auto-translate pages</span>
+      <span class="switch">
+        <input type="checkbox" id="autoToggle" checked />
+        <span class="slider"></span>
+      </span>
+    </label>
+    <label class="setting-row">
+      <span class="setting-text" id="skipSiteLabel">Skip this site</span>
+      <span class="switch">
+        <input type="checkbox" id="skipSiteToggle" />
+        <span class="slider"></span>
+      </span>
+    </label>
+  </div>
+
+  <div class="status" id="status"></div>
+
+  <div class="saved-section">
+    <div class="saved-head">
+      <span>Saved languages</span>
+      <button class="clear-btn" id="clearBtn" hidden>Clear all</button>
+    </div>
+    <div class="chips" id="cacheList">
+      <span class="empty">Downloaded automatically on first use.</span>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

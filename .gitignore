@@ -1,0 +1,13 @@
+# Private signing key — NEVER commit
+*.pem
+
+# Build artifacts
+/target/
+/dist/
+/*.zip
+/*.crx
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
