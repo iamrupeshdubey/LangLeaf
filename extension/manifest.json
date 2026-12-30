@@ -5,7 +5,6 @@
   "description": "Read any webpage in English, automatically and privately.",
   "permissions": [
     "contextMenus",
-    "activeTab",
     "scripting",
     "storage",
     "offscreen"
