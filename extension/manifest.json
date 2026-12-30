@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LangLeaf",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read any webpage in English, automatically and privately.",
   "permissions": [
     "contextMenus",
