@@ -22,6 +22,30 @@
     sv: ["och", "att", "det", "som", "för", "med", "inte", "till", "har", "den"],
   };
 
+  function samplePageText(limit) {
+    const body = document.body;
+    if (!body) return "";
+    // Fast bounded TreeWalker avoids forcing a full-page layout flush from body.innerText.
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const chunks = [];
+    let total = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const tag = parent.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "CODE" || tag === "PRE") {
+        continue;
+      }
+      const trimmed = node.nodeValue ? node.nodeValue.trim() : "";
+      if (!trimmed) continue;
+      chunks.push(trimmed);
+      total += trimmed.length + 1;
+      if (total >= limit) break;
+    }
+    return chunks.join(" ").slice(0, limit);
+  }
+
   function looksNonEnglish() {
     const htmlLang = (document.documentElement?.getAttribute("lang") || "").trim().toLowerCase();
     const primary = htmlLang.split("-")[0];
@@ -29,9 +53,8 @@
       return true;
     }
 
-    const bodyText = document.body?.innerText || "";
-    if (bodyText.length < 40) return false;
-    const sample = bodyText.slice(0, 2000);
+    const sample = samplePageText(2000);
+    if (sample.length < 40) return false;
 
     const nonLatinMatches = sample.match(NON_LATIN_RE);
     if (nonLatinMatches && nonLatinMatches.length >= 8) {
@@ -81,6 +104,17 @@
     }
   }
 
-  // Slight settle delay lets SPAs/frameworks paint initial headings.
-  setTimeout(run, 350);
+  function hasExplicitForeignLang() {
+    const htmlLang = (document.documentElement?.getAttribute("lang") || "").trim().toLowerCase();
+    const primary = htmlLang.split("-")[0];
+    return Boolean(primary && primary !== "en" && primary !== "und" && primary !== "zxx");
+  }
+
+  // Trigger immediately when <html lang> already marks a foreign page (saves 350ms on every load).
+  if (hasExplicitForeignLang()) {
+    run();
+  } else {
+    // Slight settle delay lets SPAs/frameworks paint initial headings when lang is missing.
+    setTimeout(run, 180);
+  }
 })();

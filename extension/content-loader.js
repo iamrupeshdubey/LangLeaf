@@ -150,8 +150,12 @@
     const msg = shadow.getElementById("msg");
     const restoreBtn = shadow.getElementById("restore");
     msg.textContent = text;
+    msg.title = text;
     restoreBtn.hidden = !showRestore;
     pill.classList.toggle("err", isError);
+    if (isError) {
+      console.error("[LangLeaf]", text);
+    }
   }
 
   function hideToast() {
@@ -180,6 +184,106 @@
     }, delayMs);
   }
 
+  async function translateBatchesWithDedup(wasm, lang, batches, runId, onProgress) {
+    const uniqueCache = new Map();
+    const inflight = new Map();
+    let done = 0;
+
+    // Kick off up to 2 IPC requests in flight so the worker never idles waiting on DOM/IPC hops.
+    const dispatchBatch = (batch) => {
+      const uncachedTexts = [];
+      for (const item of batch.items) {
+        if (!uniqueCache.has(item.text) && !inflight.has(item.text)) {
+          const p = { done: false };
+          inflight.set(item.text, p);
+          uncachedTexts.push(item.text);
+        }
+      }
+      if (uncachedTexts.length === 0) {
+        return Promise.resolve({ ok: true, uncachedTexts: [], translations: [] });
+      }
+      const reqPromise = chrome.runtime
+        .sendMessage({
+          type: "RPT_TRANSLATE_BATCH",
+          from: lang,
+          texts: uncachedTexts,
+        })
+        .then((res) => {
+          if (!res?.ok) {
+            throw new Error(res?.error || "Translation failed");
+          }
+          const outputs = res.translations || [];
+          for (let i = 0; i < uncachedTexts.length; i++) {
+            const val = typeof outputs[i] === "string" ? outputs[i] : "";
+            uniqueCache.set(uncachedTexts[i], val);
+            inflight.delete(uncachedTexts[i]);
+          }
+          return res;
+        })
+        .catch((err) => {
+          for (const t of uncachedTexts) inflight.delete(t);
+          throw err;
+        });
+      for (const t of uncachedTexts) inflight.set(t, reqPromise);
+      return reqPromise;
+    };
+
+    const windowSize = 2;
+    const queue = [];
+    for (let i = 0; i < Math.min(windowSize, batches.length); i++) {
+      queue.push({ batch: batches[i], promise: dispatchBatch(batches[i]) });
+    }
+    let nextIdx = queue.length;
+
+    while (queue.length > 0) {
+      if (runId !== activeRunId) {
+        for (const q of queue) q.promise.catch(() => {});
+        return { cancelled: true, done };
+      }
+      const current = queue.shift();
+      try {
+        await current.promise;
+      } catch (err) {
+        for (const q of queue) q.promise.catch(() => {});
+        throw err;
+      }
+      if (runId !== activeRunId) {
+        for (const q of queue) q.promise.catch(() => {});
+        return { cancelled: true, done };
+      }
+
+      if (nextIdx < batches.length) {
+        const upcoming = batches[nextIdx++];
+        queue.push({ batch: upcoming, promise: dispatchBatch(upcoming) });
+      }
+
+      // Wait for any duplicate text that was already dispatched in the previous overlapping batch.
+      const pendingDupes = [];
+      for (const item of current.batch.items) {
+        const p = inflight.get(item.text);
+        if (p && typeof p.then === "function") {
+          pendingDupes.push(p);
+        }
+      }
+      if (pendingDupes.length > 0) {
+        await Promise.all(pendingDupes);
+        if (runId !== activeRunId) return { cancelled: true, done };
+      }
+
+      const ids = new Uint32Array(current.batch.items.length);
+      const mapped = new Array(current.batch.items.length);
+      for (let i = 0; i < current.batch.items.length; i++) {
+        ids[i] = current.batch.items[i].id;
+        mapped[i] = uniqueCache.get(current.batch.items[i].text) || "";
+      }
+      wasm.apply_translations(ids, mapped);
+      done += current.batch.items.length;
+      if (onProgress) onProgress(done);
+    }
+
+    return { cancelled: false, done };
+  }
+
   async function runIncrementalScan() {
     if (!activeLang) return;
     if (rescanRunning || isTranslating) {
@@ -192,27 +296,10 @@
     try {
       const wasm = await getWasm();
       if (runId !== activeRunId || !activeLang) return;
-      const newSegments = wasm.collect_new_segments();
-      if (!newSegments || newSegments.length === 0) return;
+      const batches = wasm.collect_new_batches(400, 4);
+      if (!batches || batches.length === 0) return;
 
-      const batches = wasm.build_batches(newSegments, 1200, 12);
-      for (const batch of batches) {
-        if (runId !== activeRunId || !activeLang) return;
-        const res = await chrome.runtime.sendMessage({
-          type: "RPT_TRANSLATE_BATCH",
-          from: lang,
-          texts: batch.items.map((item) => item.text),
-        });
-        if (runId !== activeRunId || !activeLang) return;
-        if (!res?.ok) break;
-        const outputs = res.translations || [];
-        for (let i = 0; i < batch.items.length; i++) {
-          const translated = outputs[i];
-          if (typeof translated === "string" && translated.length > 0) {
-            wasm.apply_translation(batch.items[i].id, translated);
-          }
-        }
-      }
+      await translateBatchesWithDedup(wasm, lang, batches, runId, null);
     } catch {
       // Ignore transient DOM mutation scan errors.
     } finally {
@@ -300,53 +387,33 @@
       const langLabel = labelFor(detected);
       showToast(`Loading ${langLabel}…`);
 
-      const ensureRes = await chrome.runtime.sendMessage({
-        type: "RPT_ENSURE_MODEL",
-        from: detected,
-      });
+      // Single Rust->JS call extracts, filters, sorts by (priority, length), and packs batches.
+      // OFFSCREEN_TRANSLATE_BATCH already ensures the model is loaded (saves an extra IPC hop).
+      const batches = wasm.collect_batches(400, 4);
       if (runId !== activeRunId) return { ok: false, cancelled: true };
-      if (!ensureRes?.ok) {
-        const errText = ensureRes?.error || `No language pack for ${langLabel}.`;
-        showToast(errText, { isError: true });
-        chrome.runtime.sendMessage({ type: "RPT_BADGE", text: "!", color: "#dc2626" });
-        return { ok: false, error: errText };
-      }
-
-      const segments = wasm.collect_translatable_segments();
-      if (!segments || segments.length === 0) {
+      if (!batches || batches.length === 0) {
         showToast("Nothing to translate.", { isError: false });
         chrome.runtime.sendMessage({ type: "RPT_BADGE", text: "" });
         return { ok: true, count: 0 };
       }
 
-      const batches = wasm.build_batches(segments, 1200, 12);
-      const total = segments.length;
-      let done = 0;
-
-      for (const batch of batches) {
-        if (runId !== activeRunId) return { ok: false, cancelled: true };
-        const pct = Math.round((done / total) * 100);
-        showToast(`Translating ${langLabel} · ${pct}%`, { showRestore: done > 0 });
-
-        const res = await chrome.runtime.sendMessage({
-          type: "RPT_TRANSLATE_BATCH",
-          from: detected,
-          texts: batch.items.map((item) => item.text),
-        });
-        if (runId !== activeRunId) return { ok: false, cancelled: true };
-        if (!res?.ok) {
-          throw new Error(res?.error || "Translation failed");
-        }
-
-        const outputs = res.translations || [];
-        for (let i = 0; i < batch.items.length; i++) {
-          const translated = outputs[i];
-          if (typeof translated === "string" && translated.length > 0) {
-            wasm.apply_translation(batch.items[i].id, translated);
-          }
-          done++;
-        }
-      }
+      const total = batches.reduce((sum, b) => sum + b.items.length, 0);
+      let lastToastAt = 0;
+      const result = await translateBatchesWithDedup(
+        wasm,
+        detected,
+        batches,
+        runId,
+        (doneCount) => {
+          const now = performance.now();
+          if (doneCount < total && now - lastToastAt < 120) return;
+          lastToastAt = now;
+          const pct = Math.round((doneCount / total) * 100);
+          showToast(`Translating ${langLabel} · ${pct}%`, { showRestore: doneCount > 0 });
+        },
+      );
+      if (result.cancelled) return { ok: false, cancelled: true };
+      const done = result.done;
 
       showToast(`${langLabel} → English`, { showRestore: true });
       chrome.runtime.sendMessage({ type: "RPT_BADGE", text: "EN", color: "#10b981" });

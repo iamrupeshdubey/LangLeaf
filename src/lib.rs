@@ -138,25 +138,50 @@ fn split_whitespace(raw: &str) -> (&str, &str, &str) {
     (&raw[..start], &raw[start..end], &raw[end..])
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 fn is_worth_translating(core: &str) -> bool {
     if core.len() < 2 {
         return false;
     }
-    let has_letter = core.chars().any(|c| c.is_alphabetic());
-    if !has_letter {
+    if !core.chars().any(|c| c.is_alphabetic()) {
         return false;
     }
-    // Skip bare URLs and email addresses.
-    let lower = core.to_ascii_lowercase();
+    // Skip bare URLs and email addresses without heap-allocating a lowercased copy.
     if !core.contains(' ')
-        && (lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("www.")
+        && (starts_with_ignore_ascii_case(core, "http://")
+            || starts_with_ignore_ascii_case(core, "https://")
+            || starts_with_ignore_ascii_case(core, "www.")
             || (core.contains('@') && core.contains('.')))
     {
         return false;
     }
     true
+}
+
+/// Walk the page DOM, stash original text nodes, and return priority+length-sorted batches
+/// in a single Rust->JS serialization (avoids the segments roundtrip).
+#[wasm_bindgen]
+pub fn collect_batches(max_chars: usize, max_items: usize) -> Result<JsValue, JsValue> {
+    let already_tracked = NODES.with(|map| !map.borrow().is_empty());
+    if already_tracked {
+        let _ = restore_original();
+    }
+    let mut segments = collect_segments_vec(false)?;
+    let batches = pack_batches(&mut segments, max_chars, max_items);
+    serde_wasm_bindgen::to_value(&batches).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Incremental version of `collect_batches` for MutationObserver / tab switches.
+#[wasm_bindgen]
+pub fn collect_new_batches(max_chars: usize, max_items: usize) -> Result<JsValue, JsValue> {
+    let mut segments = collect_segments_vec(true)?;
+    let batches = pack_batches(&mut segments, max_chars, max_items);
+    serde_wasm_bindgen::to_value(&batches).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Walk the page DOM, stash original text nodes in Rust memory, and return
@@ -169,17 +194,21 @@ pub fn collect_translatable_segments() -> Result<JsValue, JsValue> {
     if already_tracked {
         let _ = restore_original();
     }
-    collect_segments_inner(false)
+    let mut segments = collect_segments_vec(false)?;
+    segments.sort_by_key(|s| s.priority);
+    serde_wasm_bindgen::to_value(&segments).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Collect only newly added or newly visible text nodes that have not been tracked yet.
 /// Used by the MutationObserver on dynamic feeds, tabs, and infinite-scroll pages.
 #[wasm_bindgen]
 pub fn collect_new_segments() -> Result<JsValue, JsValue> {
-    collect_segments_inner(true)
+    let mut segments = collect_segments_vec(true)?;
+    segments.sort_by_key(|s| s.priority);
+    serde_wasm_bindgen::to_value(&segments).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-fn collect_segments_inner(incremental: bool) -> Result<JsValue, JsValue> {
+fn collect_segments_vec(incremental: bool) -> Result<Vec<Segment>, JsValue> {
     let win = window().ok_or_else(|| JsValue::from_str("No window object"))?;
     let doc = win
         .document()
@@ -197,6 +226,14 @@ fn collect_segments_inner(incremental: bool) -> Result<JsValue, JsValue> {
 
     let mut segments: Vec<Segment> = Vec::new();
 
+    // Per-pass element caches prevent repeated ancestor walks, getComputedStyle, and layout flushes.
+    let skip_cache = WeakSet::new();
+    let ok_cache = WeakSet::new();
+    let mut last_parent: Option<Element> = None;
+    let mut last_skip = false;
+    let mut last_hidden = false;
+    let mut last_priority = 1u8;
+
     NODES.with(|nodes_cell| {
         TRACKED_SET.with(|set_cell| {
             NEXT_ID.with(|id_cell| {
@@ -213,9 +250,6 @@ fn collect_segments_inner(incremental: bool) -> Result<JsValue, JsValue> {
                     if incremental && seen.has(node.as_ref()) {
                         continue;
                     }
-                    if has_skipped_ancestor(&node) {
-                        continue;
-                    }
                     let text_node: Text = match node.dyn_into() {
                         Ok(t) => t,
                         Err(_) => continue,
@@ -226,23 +260,64 @@ fn collect_segments_inner(incremental: bool) -> Result<JsValue, JsValue> {
                         continue;
                     }
 
-                    let mut priority = 1u8;
-                    if let Some(parent) = text_node.parent_element() {
-                        if is_element_hidden(&win, &parent) {
+                    let parent = text_node.parent_element();
+                    let same_parent = match (&last_parent, &parent) {
+                        (Some(prev), Some(curr)) => prev.is_same_node(Some(curr)),
+                        _ => false,
+                    };
+
+                    let priority = if same_parent {
+                        if last_skip || last_hidden {
                             continue;
                         }
-                        let rect = parent.get_bounding_client_rect();
-                        if rect.width() == 0.0 && rect.height() == 0.0 {
-                            if let Ok(html_el) = parent.clone().dyn_into::<HtmlElement>() {
-                                if html_el.offset_parent().is_none() {
-                                    continue;
+                        last_priority
+                    } else if let Some(el) = parent.as_ref() {
+                        let skip = if skip_cache.has(el.as_ref()) {
+                            true
+                        } else if ok_cache.has(el.as_ref()) {
+                            false
+                        } else {
+                            let is_skip = has_skipped_ancestor(&text_node);
+                            if is_skip {
+                                skip_cache.add(el.as_ref());
+                            } else {
+                                ok_cache.add(el.as_ref());
+                            }
+                            is_skip
+                        };
+
+                        let mut hidden = false;
+                        let mut prio = 1u8;
+                        if !skip {
+                            if is_element_hidden(&win, el) {
+                                hidden = true;
+                            } else {
+                                let rect = el.get_bounding_client_rect();
+                                if rect.width() == 0.0 && rect.height() == 0.0 {
+                                    if let Ok(html_el) = el.clone().dyn_into::<HtmlElement>() {
+                                        if html_el.offset_parent().is_none() {
+                                            hidden = true;
+                                        }
+                                    }
+                                }
+                                if !hidden && rect.bottom() >= 0.0 && rect.top() <= viewport_h {
+                                    prio = 0;
                                 }
                             }
                         }
-                        if rect.bottom() >= 0.0 && rect.top() <= viewport_h {
-                            priority = 0;
+
+                        last_parent = parent;
+                        last_skip = skip;
+                        last_hidden = hidden;
+                        last_priority = prio;
+
+                        if skip || hidden {
+                            continue;
                         }
-                    }
+                        prio
+                    } else {
+                        1u8
+                    };
 
                     let leading_s = leading.to_string();
                     let core_s = core.to_string();
@@ -272,9 +347,7 @@ fn collect_segments_inner(incremental: bool) -> Result<JsValue, JsValue> {
         });
     });
 
-    // Ensure viewport segments come first.
-    segments.sort_by_key(|s| s.priority);
-    serde_wasm_bindgen::to_value(&segments).map_err(|e| JsValue::from_str(&e.to_string()))
+    Ok(segments)
 }
 
 /// Apply a single translated string back to its DOM text node, keeping original whitespace.
@@ -314,7 +387,8 @@ pub fn restore_original() -> u32 {
     })
 }
 
-/// Group segments into priority-ordered batches bounded by character count and item count.
+/// Group segments into priority- and length-ordered batches bounded by character and item count.
+/// Sorting by length within each priority tier avoids Marian/Bergamot padding short labels to long sentences.
 #[wasm_bindgen]
 pub fn build_batches(
     segments_js: JsValue,
@@ -323,7 +397,12 @@ pub fn build_batches(
 ) -> Result<JsValue, JsValue> {
     let mut segments: Vec<Segment> = serde_wasm_bindgen::from_value(segments_js)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    segments.sort_by_key(|s| s.priority);
+    let batches = pack_batches(&mut segments, max_chars, max_items);
+    serde_wasm_bindgen::to_value(&batches).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn pack_batches(segments: &mut [Segment], max_chars: usize, max_items: usize) -> Vec<Batch> {
+    segments.sort_by_key(|s| (s.priority, s.text.len()));
 
     let max_chars = max_chars.max(200);
     let max_items = max_items.max(1);
@@ -333,7 +412,7 @@ pub fn build_batches(
     let mut cur_chars = 0usize;
     let mut cur_priority = 0u8;
 
-    for seg in segments {
+    for seg in segments.iter() {
         let seg_len = seg.text.len();
         let flush = !current.is_empty()
             && (seg.priority != cur_priority
@@ -351,7 +430,7 @@ pub fn build_batches(
             cur_priority = seg.priority;
         }
         cur_chars += seg_len;
-        current.push(seg);
+        current.push(seg.clone());
     }
 
     if !current.is_empty() {
@@ -361,10 +440,37 @@ pub fn build_batches(
         });
     }
 
-    serde_wasm_bindgen::to_value(&batches).map_err(|e| JsValue::from_str(&e.to_string()))
+    batches
 }
 
-/// Extract a sample of visible text from the page for language detection.
+/// Apply a whole batch of translated strings in one JS->WASM call.
+#[wasm_bindgen]
+pub fn apply_translations(ids: &[u32], translations: Vec<String>) -> u32 {
+    let mut applied = 0u32;
+    NODES.with(|nodes_cell| {
+        let nodes = nodes_cell.borrow();
+        for (id, translated) in ids.iter().zip(translations.iter()) {
+            let trimmed = translated.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(stored) = nodes.get(id) {
+                let mut next = String::with_capacity(
+                    stored.leading.len() + trimmed.len() + stored.trailing.len(),
+                );
+                next.push_str(&stored.leading);
+                next.push_str(trimmed);
+                next.push_str(&stored.trailing);
+                stored.node.set_data(&next);
+                applied += 1;
+            }
+        }
+    });
+    applied
+}
+
+/// Extract a sample of visible text from the page using a bounded TreeWalker
+/// to avoid forcing a full-page layout flush from `inner_text()`.
 #[wasm_bindgen]
 pub fn get_sample_text(max_chars: usize) -> String {
     let Some(win) = window() else {
@@ -376,8 +482,45 @@ pub fn get_sample_text(max_chars: usize) -> String {
     let Some(body) = doc.body() else {
         return String::new();
     };
-    let text = body.inner_text();
-    text.chars().take(max_chars).collect()
+    const SHOW_TEXT: u32 = 0x4;
+    let Ok(walker) = doc.create_tree_walker_with_what_to_show(&body, SHOW_TEXT) else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(max_chars.min(4096));
+    let mut char_count = 0usize;
+    while let Ok(Some(node)) = walker.next_node() {
+        if let Some(parent) = node.parent_element() {
+            let tag = parent.tag_name();
+            if tag.eq_ignore_ascii_case("SCRIPT")
+                || tag.eq_ignore_ascii_case("STYLE")
+                || tag.eq_ignore_ascii_case("NOSCRIPT")
+                || tag.eq_ignore_ascii_case("CODE")
+                || tag.eq_ignore_ascii_case("PRE")
+            {
+                continue;
+            }
+        }
+        let Ok(text_node) = node.dyn_into::<Text>() else {
+            continue;
+        };
+        let raw = text_node.data();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            char_count += 1;
+        }
+        for ch in trimmed.chars() {
+            if char_count >= max_chars {
+                return out;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+    }
+    out
 }
 
 /// Normalize a BCP-47 language tag to Mozilla's Bergamot model key.

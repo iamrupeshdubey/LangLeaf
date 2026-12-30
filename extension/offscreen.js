@@ -1,9 +1,16 @@
 const REGISTRY_URL =
   "https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data/db/models.json";
 const DB_NAME = "langleaf-models";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MODELS = "models";
+const STORE_META = "meta";
 
+const REGISTRY_CACHE_KEY = "registryCache";
+const REGISTRY_TTL_MS = 4 * 60 * 60 * 1000; // Matches GCS cache-control max-age=14400
+const PARALLEL_DOWNLOAD_MIN_BYTES = 4 * 1024 * 1024;
+const PARALLEL_DOWNLOAD_PARTS = 4;
+
+let dbPromise = null;
 let worker = null;
 let workerReady = null;
 let workerSeq = 1;
@@ -13,17 +20,32 @@ const loadingLangs = new Map();
 let cachedRegistry = null;
 
 function openDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_MODELS)) {
-        db.createObjectStore(STORE_MODELS, { keyPath: "lang" });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_MODELS)) {
+          db.createObjectStore(STORE_MODELS, { keyPath: "lang" });
+        }
+        if (!db.objectStoreNames.contains(STORE_META)) {
+          db.createObjectStore(STORE_META, { keyPath: "key" });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error);
+      };
+    });
+  }
+  return dbPromise;
 }
 
 async function dbGet(lang) {
@@ -79,11 +101,11 @@ async function dbDelete(lang) {
   });
 }
 
-function callWorker(name, args) {
+function callWorker(name, args, transfer = []) {
   return new Promise((resolve, reject) => {
     const id = workerSeq++;
     pendingCalls.set(id, { resolve, reject });
-    worker.postMessage({ id, name, args });
+    worker.postMessage({ id, name, args }, transfer);
   });
 }
 
@@ -111,18 +133,48 @@ async function ensureWorker() {
       workerReady = null;
       loadedLangs.clear();
     });
-    await callWorker("initialize", [{ cacheSize: 8192 }]);
+    await callWorker("initialize", [{ cacheSize: 32768 }]);
   })();
   return workerReady;
 }
 
+async function metaGet(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, "readonly");
+    const req = tx.objectStore(STORE_META).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function metaPut(record) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, "readwrite");
+    tx.objectStore(STORE_META).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 async function getRegistry() {
   if (cachedRegistry) return cachedRegistry;
+  try {
+    const entry = await metaGet(REGISTRY_CACHE_KEY);
+    if (entry?.data && entry.savedAt && Date.now() - entry.savedAt < REGISTRY_TTL_MS) {
+      cachedRegistry = entry.data;
+      return cachedRegistry;
+    }
+  } catch {
+    // IndexedDB cache unavailable; fall through to network fetch.
+  }
   const res = await fetch(REGISTRY_URL);
   if (!res.ok) {
     throw new Error(`Failed to fetch model registry (HTTP ${res.status})`);
   }
   cachedRegistry = await res.json();
+  metaPut({ key: REGISTRY_CACHE_KEY, data: cachedRegistry, savedAt: Date.now() }).catch(() => {});
   return cachedRegistry;
 }
 
@@ -144,7 +196,44 @@ function pickModelEntry(registry, lang) {
   );
 }
 
-async function fetchAndDecompressGzip(url) {
+async function decompressGzipBuffer(compressedBuffer) {
+  const ds = new DecompressionStream("gzip");
+  const stream = new Response(compressedBuffer).body.pipeThrough(ds);
+  return new Response(stream).arrayBuffer();
+}
+
+async function fetchAndDecompressGzip(url, allowParallel = false) {
+  if (allowParallel) {
+    try {
+      const head = await fetch(url, { method: "HEAD" });
+      const total = Number(head.headers.get("content-length") || 0);
+      const acceptsRanges = (head.headers.get("accept-ranges") || "").toLowerCase() === "bytes";
+      if (head.ok && acceptsRanges && total >= PARALLEL_DOWNLOAD_MIN_BYTES) {
+        const chunkSize = Math.ceil(total / PARALLEL_DOWNLOAD_PARTS);
+        const ranges = Array.from({ length: PARALLEL_DOWNLOAD_PARTS }, (_, i) => {
+          const start = i * chunkSize;
+          const end = Math.min(total - 1, start + chunkSize - 1);
+          return fetch(url, { headers: { Range: `bytes=${start}-${end}` } }).then((r) => {
+            if (r.status !== 206) {
+              throw new Error(`Range request returned HTTP ${r.status}`);
+            }
+            return r.arrayBuffer();
+          });
+        });
+        const chunks = await Promise.all(ranges);
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(new Uint8Array(chunk), offset);
+          offset += chunk.byteLength;
+        }
+        return decompressGzipBuffer(merged);
+      }
+    } catch {
+      // Fall back to standard single-stream fetch below.
+    }
+  }
+
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Model download failed (HTTP ${res.status})`);
@@ -160,8 +249,10 @@ function reportProgress(tabId, text) {
 }
 
 async function ensureModelLoaded(lang, tabId) {
-  await ensureWorker();
+  // Start initializing the WASM worker in parallel with IndexedDB lookup / network download.
+  const workerInitPromise = ensureWorker();
   if (loadedLangs.has(lang)) {
+    await workerInitPromise;
     return;
   }
   if (loadingLangs.has(lang)) {
@@ -193,16 +284,16 @@ async function ensureModelLoaded(lang, tabId) {
       }
 
       const downloads = [
-        fetchAndDecompressGzip(`${base}/${files.model.path}`),
-        fetchAndDecompressGzip(`${base}/${files.lexicalShortlist.path}`),
+        fetchAndDecompressGzip(`${base}/${files.model.path}`, true),
+        fetchAndDecompressGzip(`${base}/${files.lexicalShortlist.path}`, false),
       ];
       if (hasSplitVocab) {
         downloads.push(
-          fetchAndDecompressGzip(`${base}/${files.srcVocab.path}`),
-          fetchAndDecompressGzip(`${base}/${files.trgVocab.path}`),
+          fetchAndDecompressGzip(`${base}/${files.srcVocab.path}`, false),
+          fetchAndDecompressGzip(`${base}/${files.trgVocab.path}`, false),
         );
       } else {
-        downloads.push(fetchAndDecompressGzip(`${base}/${files.vocab.path}`));
+        downloads.push(fetchAndDecompressGzip(`${base}/${files.vocab.path}`, false));
       }
 
       const buffers = await Promise.all(downloads);
@@ -233,19 +324,25 @@ async function ensureModelLoaded(lang, tabId) {
       reportProgress(tabId, `Loading ${lang.toUpperCase()}…`);
     }
 
+    await workerInitPromise;
     const vocabs =
       record.srcVocab && record.trgVocab
         ? [record.srcVocab, record.trgVocab]
         : [record.vocab, record.vocab];
+    const transferList = Array.from(new Set([record.model, record.lex, ...vocabs]));
 
-    await callWorker("loadTranslationModel", [
-      { from: lang, to: "en" },
-      {
-        model: record.model,
-        shortlist: record.lex,
-        vocabs,
-      },
-    ]);
+    await callWorker(
+      "loadTranslationModel",
+      [
+        { from: lang, to: "en" },
+        {
+          model: record.model,
+          shortlist: record.lex,
+          vocabs,
+        },
+      ],
+      transferList,
+    );
     loadedLangs.add(lang);
   })();
 
